@@ -316,6 +316,7 @@ label.field{display:block; font-size:12px; color:var(--sub); margin:12px 0 4px;}
       <button type="button" class="btn secondary" id="orientPortrait" data-orient="portrait">縦（上下に積む）</button>
     </div>
     <p class="hint" id="printStandaloneNote" hidden style="color:var(--out); font-weight:600;">⚠ ホーム画面のアイコンから開いていると、印刷画面が出ないことがあります。出ないときは下のボタンでブラウザに切り替えてください（同期の設定は引き継がれます）。<button type="button" class="btn secondary" id="printOpenBrowser" style="margin-top:8px;">ブラウザで開いて印刷</button></p>
+    <p class="hint" id="reprintNote" hidden style="color:var(--in); font-weight:600; font-size:14px;">画面を読み込み直しました。もう一度「🖨 印刷する」を押してください。</p>
     <button class="btn" id="btnPrint">🖨 印刷する</button>
     <button type="button" class="btn secondary" id="printTrouble">印刷画面が出ないときは</button>
     <p class="hint">1時間帯＝1ページ。PDF にするなら印刷画面で「PDF として保存」。コピー機が縦しか受け付けないときは「縦」を選んでください。iPhone の Safari は横向きの指定を守らず縦で刷ることがあるので、iPhone から刷るときも「縦」が確実です。</p>
@@ -1320,9 +1321,42 @@ function renderPrintTab() {
   ob.hidden = !canOpenInBrowser();
   ob.textContent = browserName() + ' で開いて印刷';
 }
+// 携帯の Safari・Chrome は、印刷画面を一度閉じる（取り消す）と、同じページからの 2 回目の window.print() を受け付けないことがある
+// （2026-12-08 主の実機: 1 回目は出る・取り消してもう一度押すと出ない。ブラウザ側の連続印刷よけ）。
+// 2 回目からは先にページを読み込み直して「初回」の状態に戻し、印刷タブと選択を復元してもう一度押してもらう
+const REPRINT_KEY = 'shikomi-reprint-v1';
+let printAttempts = 0;
+function isMobile() { return isIOS() || isAndroid(); }
+function reloadForReprint() {
+  try {
+    sessionStorage.setItem(REPRINT_KEY, JSON.stringify({
+      off: Array.from(document.querySelectorAll('#printSheets input')).filter(i => !i.checked).map(i => i.value),
+      combine: document.getElementById('printCombine').checked,
+    }));
+  } catch (e) {}
+  location.reload();
+}
+// 起動時: 読み込み直しの続きなら、印刷タブと選択を戻して案内する
+function resumeReprint() {
+  let st = null;
+  try { st = JSON.parse(sessionStorage.getItem(REPRINT_KEY)); sessionStorage.removeItem(REPRINT_KEY); } catch (e) {}
+  if (!st) return false;
+  activateTab('print');
+  const off = new Set(Array.isArray(st.off) ? st.off : []);
+  document.querySelectorAll('#printSheets input').forEach(i => { i.checked = !off.has(i.value); });
+  document.getElementById('printCombine').checked = st.combine !== false;
+  renderPrintPreview();
+  const el = document.getElementById('reprintNote');
+  el.hidden = false;
+  document.getElementById('btnPrint').scrollIntoView({ block: 'center' });
+  return true;
+}
 function doPrint() {
   const ids = selectedPrintSheets();
   if (!ids.length) { toast('印刷する時間帯を選んでください'); return; }
+  document.getElementById('reprintNote').hidden = true;
+  if (isMobile() && printAttempts >= 1) { reloadForReprint(); return; }
+  printAttempts++;
   fillPrintArea();
   printWithFallback();
 }
@@ -1771,6 +1805,7 @@ applyPageStyle(ui.orient);
 initSwipe();
 initSync();
 if (handoff && handoff.go === 'print') activateTab('print');
+resumeReprint();
 if (!operator) setTimeout(openOperatorDialog, 400);
 </script>
 </body>

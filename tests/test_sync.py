@@ -675,6 +675,26 @@ def test_standalone(browser, base):
     check('Android のアプリ表示: 注意と「Chrome で開いて印刷」', not p4.locator('#printStandaloneNote').is_hidden() and p4.inner_text('#printOpenBrowser') == 'Chrome で開いて印刷')
     check('Android の引き継ぎ URL に同期先は載せない', p4.evaluate('handoffUrl()').endswith('?go=print'))
 
+    # 携帯: 2 回目の印刷は、先に読み込み直して「初回」に戻す（取り消したあと同じページからは印刷画面が出ない端末がある）
+    p4.evaluate("window.__n = 0; window.print = () => { window.__n++; window.dispatchEvent(new Event('afterprint')); }; null")
+    p4.locator('#printSheets input').nth(1).uncheck()
+    p4.uncheck('#printCombine')
+    p4.click('#btnPrint')
+    check('携帯: 1 回目はそのまま印刷を呼ぶ', p4.evaluate('window.__n') == 1 and p4.locator('#reprintNote').is_hidden())
+    p4.evaluate("window.__alive = true")
+    p4.click('#btnPrint')
+    p4.wait_for_function("window.__alive === undefined && document.querySelector('#tab-print.active') && !document.getElementById('reprintNote').hidden", timeout=5000)
+    check('携帯: 2 回目は読み込み直して印刷タブに戻り、もう一度押すよう案内', True)
+    boxes = p4.evaluate("Array.from(document.querySelectorAll('#printSheets input')).map(i => i.checked)")
+    check('読み込み直しても、選んだ時間帯と「まとめる」の選択が残る', boxes[1] is False and boxes.count(True) == len(boxes) - 1 and not p4.is_checked('#printCombine'), str(boxes))
+    check('紙面も選択どおり', p4.locator('#printArea .p-page').count() == (len(boxes) - 1) * p4.evaluate('liveFixtures().length'))
+    p4.evaluate("window.__n = 0; window.print = () => { window.__n++; window.dispatchEvent(new Event('afterprint')); }; null")
+    p4.click('#btnPrint')
+    check('読み込み直したあとの 1 回目は印刷を呼び、案内は消える', p4.evaluate('window.__n') == 1 and p4.locator('#reprintNote').is_hidden())
+    p4.reload()
+    p4.wait_for_selector('#board .cell', state='attached')
+    check('ふつうの再読込では印刷タブに飛ばない', p4.locator('#tab-print.active').count() == 0)
+
     for name, pg in (('アプリ表示', page), ('引き継ぎ先', p2), ('不正な値', p3), ('Android', p4)):
         check(f'{name}: JS エラーなし', not pg.errors, str(pg.errors[:3]))
     for c in (ctx, ctx2, ctx3, ctx4):
