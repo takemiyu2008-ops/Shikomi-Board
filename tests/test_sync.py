@@ -701,6 +701,48 @@ def test_standalone(browser, base):
         c.close()
 
 
+def pdf_pages(page):
+    return len(re.findall(rb'/Type\s*/Page(?![s\w])', page.pdf(prefer_css_page_size=True)))
+
+
+def test_print_fit(browser, base):
+    print('[印刷: 1 時間帯を 1 枚に収める]')
+    ctx, page = new_page(browser)
+    page.goto(f'{base}/local/index.html')
+    page.wait_for_selector('#board .cell')
+    page.click('nav.tabs button[data-tab=print]')
+    n = page.locator('#printSheets input').count()
+    zooms = "Array.from(document.querySelectorAll('#printArea .p-page')).map(p => p.style.zoom || '1')"
+    for orient in ('landscape', 'portrait'):
+        page.evaluate(f"setOrient('{orient}')")
+        check(f'{orient}: 初期の什器は縮めずに {n} 枚', page.evaluate(zooms) == ['1'] * n and pdf_pages(page) == n, f'{page.evaluate(zooms)} {pdf_pages(page)}')
+    # 段を増やし、長いメモを入れて 1 枚に入りきらなくする
+    page.evaluate("""(() => {
+      ['fx-bread', 'fx-fryer'].forEach(id => { const f = store.fixtures[id]; for (let i = 0; i < 4; i++) f.shelves.push({ slots: 4 }); stamp(f); });
+      for (let r = 0; r < 8; r++) for (let c = 0; c < 4; c++) setCell('sh-am', 'fx-bread', r, c, { pid: 'p-b09', qty: 12, memo: '長いメモ長いメモ長いメモ長いメモ長いメモ長いメモ' });
+      save(); renderAll();
+    })()""")
+    for orient in ('landscape', 'portrait'):
+        page.evaluate(f"setOrient('{orient}')")
+        z = [float(x) for x in page.evaluate(zooms)]
+        check(f'{orient}: 入りきらないページは縮める', z[0] < 1, str(z))
+        check(f'{orient}: 縮めて {n} 枚ちょうどに収まる（見出しだけのページが出ない）', pdf_pages(page) == n, str(pdf_pages(page)))
+        check(f'{orient}: プレビューも同じ縮め方', page.evaluate("document.querySelector('#printPreview .p-page').style.zoom") == str(z[0]).rstrip('0').rstrip('.') or abs(float(page.evaluate("document.querySelector('#printPreview .p-page').style.zoom")) - z[0]) < 1e-6)
+    check('JS エラーなし', not page.errors, str(page.errors[:3]))
+    ctx.close()
+    # iPhone は横の指定を守らないので、いつも縦で組む
+    ctx, page = new_page(browser, user_agent=IPHONE_UA)
+    page.goto(f'{base}/local/index.html')
+    page.wait_for_selector('#board .cell')
+    page.evaluate("setOrient('landscape')")
+    page.click('nav.tabs button[data-tab=print]')
+    check('iPhone: 横を選んでいても縦で組み、横のボタンは押せない',
+          page.locator('#printArea .p-page.p-portrait').count() == page.locator('#printArea .p-page').count()
+          and 'portrait' in page.evaluate("document.getElementById('pageStyle').textContent")
+          and page.locator('#orientLandscape').is_disabled() and page.locator('#orientPortrait.selected').count() == 1)
+    ctx.close()
+
+
 def main():
     tmp = Path(tempfile.mkdtemp(prefix='shikomi-test-'))
     try:
@@ -712,6 +754,7 @@ def main():
             test_local(browser, base)
             test_sync(browser, base)
             test_standalone(browser, base)
+            test_print_fit(browser, base)
             browser.close()
         srv.shutdown()
     finally:
