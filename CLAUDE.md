@@ -8,7 +8,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 手書きの配置メモをやめ、スタッフ全員が同じ配置表を見て、A4 横で印刷もできる。
 
 - `index.html` 1ファイルのアプリ（GitHub Pages で公開。現金管理アプリ・仕入台帳と同じ作り。仕入台帳 `~/work/仕入台帳/` から同期・印刷の仕組みを移植）
-- `tests/test_sync.py` … Playwright E2E（モック RTDB・2 端末）
+- `tests/test_sync.py` … Playwright E2E（モック RTDB・2 端末・知らせの接続・アプリ表示からの印刷と引き継ぎ）
 - `database.rules.json` / `.firebaserc` … Firebase プロジェクト `shikomi-sync` のルール
 - `SETUP.md` … 管理者向けの初回設定手順
 
@@ -44,7 +44,9 @@ store = { version, fixtures:{id→…}, products:{id→…}, sheets:{id→…}, 
 ### クラウド同期（Firebase Realtime Database / REST のみ）
 仕入台帳の `syncMonth` を 1 ノード用に単純化したもの。
 - パス `/shikomi/<storeId>/doc`（`{meta:{rev,at}, data: store}`）。`storeId = SHA-256('shikomi-store:' + パスコード)`
-- `syncDoc`: GET（ETag 付き）→ `mergeStore` → 違えば if-match PUT → 412 なら再取得して 3 回まで再試行。800ms デバウンス、60 秒ごとに `meta` だけポーリング、`online`・`visibilitychange` で同期
+- `syncDoc`: GET（ETag 付き）→ `mergeStore` → 違えば if-match PUT → 412 なら再取得して 3 回まで再試行。800ms デバウンス、`online`・`visibilitychange` で同期
+- **即時の知らせ**（2026-12-08「反映が遅い」への対処。それまでは 60 秒の見回りだけで最長 1 分待った）: `openStream` が `new EventSource(docUrl('/meta'))` で RTDB の REST ストリーミングを聞き、`put`／`patch` で届いた `rev` を `sync.remoteRev` に置く → `checkRemote` が `sync.lastRev` と違えば `syncNow`（知らせは一度使ったら捨てる＝古い知らせで同期を繰り返さない。自分の PUT の知らせは `lastRev` と一致するので何もしない）。画面が表にある間だけ張る（裏では `closeStream`）。本番で実測 1.2〜1.4 秒（うち 0.8 秒はデバウンス）
+- **60 秒の見回り `pollTick` は保険**として残す。前回の同期が失敗したまま（`syncFailed`）なら相手側に変化が無くても送り直し、閉じてしまった知らせの接続も開き直す。知らせの接続がつながり直したとき（`onopen`）も、失敗していれば送り直す
 - **別の Firebase プロジェクト `shikomi-sync`**（RTDB のルールはプロジェクトに 1 つで、デプロイで丸ごと上書きされるため、現金管理・予約台帳・仕入台帳とは分ける）。Spark 無料枠で足りる
 
 ### 印刷
@@ -52,6 +54,13 @@ store = { version, fixtures:{id→…}, products:{id→…}, sheets:{id→…}, 
 - 1 時間帯＝1 ページ。`combine` で全什器を 1 ページに。**用紙の向き** `ui.orient`（landscape／portrait・端末に保存）: 横は什器を左右に並べ、縦は `.p-portrait` で上下に積み枠を少し低くして A4 縦 1 ページに収める（2 什器×4 段で高さ約 872px／1047px）。`@page` は CSS に書かず、印刷直前に `applyPageStyle` が `#pageStyle` へ書き込む（後から向きを変えられるようにするため）
 - 画面のプレビューは同じ HTML を幅 273mm で組み、`transform: scale()` で縮小
 - **印刷画面が開かない端末への案内**（2026-11-17 Android で「押しても反応しない」）: LINE などのアプリ内ブラウザ（WebView）は `window.print()` が何もしない。`printWithFallback` が `beforeprint`／`afterprint`／`blur`／`visibilitychange` を 1.5 秒待ち、どれも来なければ `#printHelpOverlay`（Chrome で開く intent リンク・URL コピー）を出す。UA でアプリ内ブラウザと分かるとき（`isInAppBrowser`）は印刷タブに先に注意を出す。プリンターが一覧に出ないのは Android 側の印刷サービスの問題で、コードでは直せない（説明文で案内）
+- **ホーム画面のアイコン（アプリ表示）で「押しても何も起きない・案内も出ない」**（2026-12-08 iPhone・Android。**真因は実機未確認**。アプリ表示では `window.print()` が効かない端末がある、という見立て）への対処:
+  - `isStandalone`（`navigator.standalone`／`display-mode`）のとき、印刷タブに `#printStandaloneNote` と「Safari／Chrome で開いて印刷」（`openInBrowser`）を先に出す。iPhone は `x-safari-https://`、Android は Chrome の intent リンク
+  - iPhone はアプリ表示と Safari で localStorage が別。`handoffUrl` が同期先（storeId）・操作者・`go=print` を URL の `#` 以降に付け、起動時の `takeHandoff` が受け取ってすぐ URL から消す。同期先は未設定の端末だけが受け取る（上書きしない）。Android は保存場所が共通で、intent リンクは `#` を運べないので `?go=print` だけ
+  - `printWithFallback` は**強い合図（`afterprint`・画面が裏に回る）だけを「開いた」とみなす**。`beforeprint`／`blur` は印刷画面が出なくても来る端末があるので決め手にしない。1.5 秒後に強い合図が無ければ、合図ゼロ・アプリ表示・アプリ内ブラウザなら案内を出し、ふつうのブラウザで弱い合図だけなら toast のみ（iPhone の Safari は印刷画面が出ている間 `afterprint` が来ないので、案内を出すと誤報になる）
+  - 「印刷画面が出ないときは」ボタン（`#printTrouble`）を常設。案内の端末情報に表示の種類と来た合図（`printDiag.signals`）を出す → 直らなければこの写真で真因を確定する
+  - 印刷の間は知らせの接続を閉じる（Safari に「EventSource がつながっていると `window.print()` が動かない」という古い報告があるため）
+  - 次の手（未着手）: 配置表を画像にして共有メニューから刷る方式
 - `fillPrintArea` が `#printArea` と `@page` を**常に最新に保つ**（プレビューを描くたび）。ボタンが効かない端末でも、ブラウザのメニュー（Chrome の ︙→共有→印刷）から同じ配置表が刷れるようにするため。Android の原因は実機未確認（2026-11-17 時点。店の Wi-Fi 未接続でプリンターが出ない線が有力）
 
 ## 技術方針（ユーザーと合意済みの制約）

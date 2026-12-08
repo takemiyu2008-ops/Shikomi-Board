@@ -315,7 +315,9 @@ label.field{display:block; font-size:12px; color:var(--sub); margin:12px 0 4px;}
       <button type="button" class="btn secondary" id="orientLandscape" data-orient="landscape">横（左右に並ぶ）</button>
       <button type="button" class="btn secondary" id="orientPortrait" data-orient="portrait">縦（上下に積む）</button>
     </div>
+    <p class="hint" id="printStandaloneNote" hidden style="color:var(--out); font-weight:600;">⚠ ホーム画面のアイコンから開いていると、印刷画面が出ないことがあります。出ないときは下のボタンでブラウザに切り替えてください（同期の設定は引き継がれます）。<button type="button" class="btn secondary" id="printOpenBrowser" style="margin-top:8px;">ブラウザで開いて印刷</button></p>
     <button class="btn" id="btnPrint">🖨 印刷する</button>
+    <button type="button" class="btn secondary" id="printTrouble">印刷画面が出ないときは</button>
     <p class="hint">1時間帯＝1ページ。PDF にするなら印刷画面で「PDF として保存」。コピー機が縦しか受け付けないときは「縦」を選んでください。iPhone の Safari は横向きの指定を守らず縦で刷ることがあるので、iPhone から刷るときも「縦」が確実です。</p>
     <p class="hint"><b>Android で印刷できないとき</b>：① スマホを<b>店の Wi-Fi</b> につなぐ（モバイル通信のままだとプリンターが見つかりません）。② 印刷画面の上の「プリンターを選択」→「すべてのプリンター」から店のプリンターを選ぶ。出てこなければ、スマホの「設定」で「印刷」を検索して「既定の印刷サービス」をオンに。③ ボタンを押しても印刷画面が出ないときは、Chrome 右上の「︙」→「共有」→「印刷」からも同じ配置表を刷れます。</p>
     <p class="hint" id="printInAppNote" hidden style="color:var(--out); font-weight:600;">⚠ いまはアプリの中のブラウザで開いているため、このままでは印刷できません。<button type="button" class="btn secondary" id="printInAppHelp" style="margin-top:8px;">印刷できる開き方を見る</button></p>
@@ -463,8 +465,9 @@ label.field{display:block; font-size:12px; color:var(--sub); margin:12px 0 4px;}
 <!-- 印刷画面が開かなかったときの案内 -->
 <div class="modal-overlay" id="printHelpOverlay">
   <div class="modal">
-    <h2>印刷画面を開けませんでした</h2>
-    <p class="desc">ボタンからは印刷画面を開けませんでした。<strong>Chrome 右上の「︙」→「共有」→「印刷」</strong>（iPhone は共有ボタン→「プリント」）を試してください。同じ配置表が刷れます。</p>
+    <h2>印刷画面が出ないときは</h2>
+    <p class="desc" id="printHelpStandalone" hidden><strong>ホーム画面のアイコンから開いているとき</strong>は、ボタンを押しても印刷画面が出ないことがあります。下のボタンでブラウザに切り替えると印刷できます（同期の設定と操作者は引き継がれます）。</p>
+    <p class="desc">ボタンで印刷画面が出ないときは、<strong>Chrome 右上の「︙」→「共有」→「印刷」</strong>（iPhone は共有ボタン→「プリント」）を試してください。同じ配置表が刷れます。</p>
     <p class="desc">メニューに印刷が無いときは、ほかのアプリの中で開いている可能性があります。<strong id="printHelpBrowser">Chrome</strong> で開き直してください。</p>
     <button class="btn" id="printHelpChrome" hidden>Chrome で開く</button>
     <button class="btn secondary" id="printHelpCopy">この画面の URL をコピー</button>
@@ -1309,7 +1312,14 @@ function fillPrintArea() {
   applyPageStyle(ui.orient);
   document.getElementById('printArea').innerHTML = buildPrintHtml(selectedPrintSheets(), document.getElementById('printCombine').checked, ui.orient);
 }
-function renderPrintTab() { renderPrintSheets(); renderPrintPreview(); document.getElementById('printInAppNote').hidden = !isInAppBrowser(); }
+function renderPrintTab() {
+  renderPrintSheets(); renderPrintPreview();
+  document.getElementById('printInAppNote').hidden = !isInAppBrowser();
+  document.getElementById('printStandaloneNote').hidden = !isStandalone() || isInAppBrowser();
+  const ob = document.getElementById('printOpenBrowser');
+  ob.hidden = !canOpenInBrowser();
+  ob.textContent = browserName() + ' で開いて印刷';
+}
 function doPrint() {
   const ids = selectedPrintSheets();
   if (!ids.length) { toast('印刷する時間帯を選んでください'); return; }
@@ -1321,45 +1331,100 @@ function doPrint() {
 // どれも来なければ「開けなかった」とみなして案内を出す
 const PRINT_WAIT_MS = 1500;
 function isAndroid() { return /Android/i.test(navigator.userAgent); }
+function isIOS() { return /iPhone|iPad|iPod/i.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1); }
 function isInAppBrowser() { return /Line\/|; wv\)|FBAN|FBAV|Instagram|MicroMessenger/i.test(navigator.userAgent); }
+// ホーム画面のアイコンから「アプリ表示」で開いているか（2026-12-08 iPhone・Android とも「押しても何も起きない」。実機の原因は未確定）
+function isStandalone() {
+  if (navigator.standalone === true) return true;
+  if (!window.matchMedia) return false;
+  return ['standalone', 'minimal-ui', 'fullscreen'].some(m => window.matchMedia(`(display-mode: ${m})`).matches);
+}
+// 印刷を押したあとに来た合図（案内画面に出して原因の切り分けに使う）
+const printDiag = { signals: [], at: 0 };
 function printWithFallback() {
-  let opened = false, timer = null;
+  let strong = false, timer = null;
+  const seen = new Set();
+  printDiag.signals = []; printDiag.at = Date.now();
   const mq = window.matchMedia ? window.matchMedia('print') : null;
-  const mark = () => { opened = true; cleanup(); };
-  const onVis = () => { if (document.hidden) mark(); };
-  const cleanup = () => {
+  const note = name => { if (!seen.has(name)) { seen.add(name); printDiag.signals.push(name); } };
+  // 強い合図（印刷が終わった・画面が裏に回った）だけを「開いた」とみなす。
+  // beforeprint や blur は、印刷画面が出ないのに来る端末があるので決め手にしない
+  const onBefore = () => note('beforeprint');
+  const onBlur = () => note('blur');
+  const onMq = () => note('media');
+  const onAfter = () => { note('afterprint'); strong = true; finish(); };
+  const onVis = () => { if (document.hidden) { note('hidden'); strong = true; finish(); } };
+  const finish = () => {
     clearTimeout(timer);
-    window.removeEventListener('beforeprint', mark); window.removeEventListener('afterprint', mark);
-    window.removeEventListener('blur', mark); document.removeEventListener('visibilitychange', onVis);
-    if (mq && mq.removeEventListener) mq.removeEventListener('change', mark);
+    window.removeEventListener('beforeprint', onBefore); window.removeEventListener('afterprint', onAfter);
+    window.removeEventListener('blur', onBlur); document.removeEventListener('visibilitychange', onVis);
+    if (mq && mq.removeEventListener) mq.removeEventListener('change', onMq);
+    openStream();
   };
-  window.addEventListener('beforeprint', mark); window.addEventListener('afterprint', mark);
-  window.addEventListener('blur', mark); document.addEventListener('visibilitychange', onVis);
-  if (mq && mq.addEventListener) mq.addEventListener('change', mark);
+  window.addEventListener('beforeprint', onBefore); window.addEventListener('afterprint', onAfter);
+  window.addEventListener('blur', onBlur); document.addEventListener('visibilitychange', onVis);
+  if (mq && mq.addEventListener) mq.addEventListener('change', onMq);
+  // Safari には「EventSource がつながっていると印刷が動かない」という古い報告があるので、印刷の間だけ知らせの接続を閉じる
+  closeStream();
   try {
     if (typeof window.print !== 'function') throw new Error('no print');
     window.print();
-  } catch (e) { cleanup(); openPrintHelp(); return; }
-  if (opened) return;
-  timer = setTimeout(() => { cleanup(); if (!opened) openPrintHelp(); }, PRINT_WAIT_MS);
+  } catch (e) { note('error'); finish(); openPrintHelp(); return; }
+  if (strong) return;
+  timer = setTimeout(() => {
+    finish();
+    if (strong) return;
+    // 合図が何も無い／アプリ表示・アプリ内ブラウザ → 案内を出す。ふつうのブラウザで弱い合図だけなら、印刷画面が出ている最中かもしれないので一言だけ
+    if (!seen.size || isStandalone() || isInAppBrowser()) openPrintHelp();
+    else toast('印刷画面が出ないときは、下の「印刷画面が出ないときは」へ');
+  }, PRINT_WAIT_MS);
 }
-function pageUrl() { return location.href.split('#')[0]; }
+function pageUrl() { return location.href.split(/[?#]/)[0]; }
+// ブラウザで開き直すための URL。iPhone はアプリ表示と Safari で保存場所が別なので、同期先と操作者を # 以降に付けて渡す
+// （# 以降はサーバーに送られない。受け取った側は takeHandoff がすぐ URL から消す）。Android は Chrome と保存場所が同じなので印だけ
+function handoffUrl() {
+  const p = new URLSearchParams();
+  p.set('go', 'print');
+  if (isAndroid()) return pageUrl() + '?' + p.toString();
+  if (sync.storeId) p.set('s', sync.storeId);
+  if (operator) p.set('o', operator);
+  return pageUrl() + '#' + p.toString();
+}
+// 起動時: 引き継ぎの印を読み取り、URL から消す。同期先はこの端末が未設定のときだけ受け取る（別の店の設定を黙って上書きしない）
+function takeHandoff() {
+  const p = new URLSearchParams((location.hash || '').slice(1));
+  new URLSearchParams(location.search).forEach((v, k) => { if (!p.has(k)) p.set(k, v); });
+  if (!p.has('go') && !p.has('s')) return null;
+  try { history.replaceState(null, '', location.pathname); } catch (e) {}
+  const s = p.get('s'), o = p.get('o');
+  if (s && /^[0-9a-f]{64}$/.test(s) && SYNC_DB_URL && !localStorage.getItem(SYNC_KEY)) localStorage.setItem(SYNC_KEY, JSON.stringify({ storeId: s }));
+  if (o && OPERATORS.includes(o) && !operator) { operator = o; localStorage.setItem(OPERATOR_KEY, o); }
+  return { go: p.get('go') };
+}
+function canOpenInBrowser() { return /^https?:$/.test(location.protocol) && (isAndroid() || (isIOS() && isStandalone())); }
+function browserName() { return isAndroid() ? 'Chrome' : 'Safari'; }
 function openPrintHelp() {
-  const android = isAndroid();
-  document.getElementById('printHelpBrowser').textContent = android ? 'Chrome' : 'Safari';
-  document.getElementById('printHelpChrome').hidden = !(android && /^https?:$/.test(location.protocol));
+  document.getElementById('printHelpBrowser').textContent = browserName();
+  const btn = document.getElementById('printHelpChrome');
+  btn.hidden = !canOpenInBrowser();
+  btn.textContent = browserName() + ' で開く';
+  document.getElementById('printHelpStandalone').hidden = !isStandalone();
   document.getElementById('printHelpUrl').hidden = true;
-  document.getElementById('printHelpUa').textContent = navigator.userAgent;
+  document.getElementById('printHelpUa').textContent =
+    `${navigator.userAgent} ／ 表示: ${isStandalone() ? 'アプリ表示（ホーム画面）' : isInAppBrowser() ? 'アプリ内ブラウザ' : 'ブラウザ'}` +
+    ` ／ 合図: ${printDiag.at ? (printDiag.signals.join('・') || 'なし') : '未実行'}`;
   document.getElementById('printHelpOverlay').classList.add('show');
 }
 function closePrintHelp() { document.getElementById('printHelpOverlay').classList.remove('show'); }
-// Android: Chrome を名指しで開く intent リンク。アプリ内ブラウザによっては効かないので URL のコピーも併設
-function openInChrome() {
-  const u = new URL(pageUrl());
-  location.href = `intent://${u.host}${u.pathname}${u.search}#Intent;scheme=${u.protocol.replace(':', '')};package=com.android.chrome;end`;
+// Android: Chrome を名指しで開く intent リンク。iPhone: x-safari-https で Safari を開く（iOS 17 以降）。
+// どちらも端末によっては効かないので URL のコピーも併設
+function openInBrowser() {
+  const u = new URL(handoffUrl());
+  if (isAndroid()) location.href = `intent://${u.host}${u.pathname}${u.search}#Intent;scheme=${u.protocol.replace(':', '')};package=com.android.chrome;end`;
+  else location.href = 'x-safari-' + u.href;
 }
 function copyPageUrl() {
-  const url = pageUrl();
+  const url = isStandalone() ? handoffUrl() : pageUrl();
   const fallback = () => {
     const box = document.getElementById('printHelpUrl');
     box.hidden = false; box.value = url; box.focus(); box.select();
@@ -1402,7 +1467,7 @@ function importJson(file) {
 }
 
 // ===== クラウド同期（Firebase Realtime Database / REST のみ・SDK不使用） =====
-const sync = { storeId: null, status: 'unset', busy: false, pending: false, lastRev: null };
+const sync = { storeId: null, status: 'unset', busy: false, pending: false, lastRev: null, remoteRev: undefined };
 function syncConfigured() { return !!(SYNC_DB_URL && sync.storeId); }
 const docUrl = suffix => `${SYNC_DB_URL}/shikomi/${sync.storeId}/doc${suffix || ''}.json`;
 async function sha256Hex(text) {
@@ -1479,11 +1544,56 @@ async function syncNow() {
   } finally {
     sync.busy = false;
     if (sync.pending) { sync.pending = false; syncNow(); }
+    else checkRemote();
   }
+}
+// ===== 即時の知らせ（RTDB の REST ストリーミング / EventSource） =====
+// meta だけを聞き、rev が手元と違えば本同期する。60 秒の見回り（pollTick）は保険として残す
+let stream = null;
+function syncFailed() { return sync.status === 'error' || sync.status === 'offline'; }
+// 知らせで届いた rev が手元の rev と違えば同期する。一度使った知らせは捨てる（古い知らせで同期を繰り返さないため）
+function checkRemote() {
+  if (sync.busy || sync.remoteRev === undefined) return;
+  const differs = sync.remoteRev !== (sync.lastRev || null);
+  sync.remoteRev = undefined;
+  if (differs) syncNow();
+}
+function openStream() {
+  if (stream || !syncConfigured() || document.hidden || typeof EventSource !== 'function') return;
+  let es;
+  try { es = new EventSource(docUrl('/meta')); } catch (e) { return; }
+  stream = es;
+  const onChange = e => {
+    if (stream !== es) return;
+    let rev;
+    try {
+      const m = JSON.parse(e.data);
+      if (!m) return;
+      if (m.path === '/') rev = (m.data && m.data.rev) || null;
+      else if (m.path === '/rev') rev = m.data || null;
+      else return;
+    } catch (err) { return; }
+    sync.remoteRev = rev;
+    checkRemote();
+  };
+  es.addEventListener('put', onChange);
+  es.addEventListener('patch', onChange);
+  es.addEventListener('cancel', () => { if (stream === es) closeStream(); });
+  // つながり直した＝通信が戻った。送りそこねた変更があれば送り直す
+  es.onopen = () => { if (stream === es && syncFailed()) syncNow(); };
+  // 通信が切れただけなら EventSource が自分でつなぎ直す。閉じてしまったとき（CLOSED）は次の見回りで開き直す
+  es.onerror = () => { if (es.readyState === 2 && stream === es) stream = null; };
+}
+function closeStream() {
+  if (stream) { const es = stream; stream = null; es.close(); }
+  sync.remoteRev = undefined;
 }
 // 60秒ごとの軽量ポーリング。meta（数十バイト）だけ見て、変化があった時のみ本同期する
 async function pollTick() {
   if (!syncConfigured() || sync.busy || document.hidden) return;
+  openStream();
+  // 前回の同期が失敗したままなら、相手側に変化が無くても送り直す（送りそこねた変更を取りこぼさない）
+  if (syncFailed()) { syncNow(); return; }
   try {
     const res = await fetch(docUrl('/meta'));
     if (!res.ok) return;
@@ -1495,9 +1605,10 @@ async function pollTick() {
 function initSync() {
   loadSyncConfig();
   setSyncStatus(syncConfigured() ? 'syncing' : 'unset');
-  if (syncConfigured()) syncNow();
+  if (syncConfigured()) { syncNow(); openStream(); }
   window.addEventListener('online', () => syncNow());
-  document.addEventListener('visibilitychange', () => { if (!document.hidden) syncNow(); });
+  // 画面が表にある間だけ知らせの接続を張る（裏では電池と同時接続数の節約のため閉じる）
+  document.addEventListener('visibilitychange', () => { if (document.hidden) closeStream(); else { syncNow(); openStream(); } });
   setInterval(pollTick, 60000);
 }
 function openSyncDialog() {
@@ -1530,6 +1641,7 @@ async function connectSync() {
     document.getElementById('syncPasscode').value = '';
     closeSyncDialog();
     await syncNow();
+    openStream();
     toast('クラウド同期を開始しました');
   } catch (e) {
     msg.textContent = '接続できません。通信環境を確認してください';
@@ -1537,6 +1649,7 @@ async function connectSync() {
 }
 function disconnectSync() {
   if (!confirm('この端末の同期を解除します。配置表は消えません（この端末に残ります）。よろしいですか？')) return;
+  closeStream();
   sync.storeId = null; sync.lastRev = null;
   saveSyncConfig();
   setSyncStatus('unset');
@@ -1621,7 +1734,9 @@ on('epClose', closeProductDialog);
 // 印刷
 on('btnPrint', doPrint);
 on('printInAppHelp', openPrintHelp);
-on('printHelpChrome', openInChrome);
+on('printHelpChrome', openInBrowser);
+on('printOpenBrowser', openInBrowser);
+on('printTrouble', openPrintHelp);
 on('printHelpCopy', copyPageUrl);
 on('printHelpClose', closePrintHelp);
 on('printCombine', renderPrintPreview, 'change');
@@ -1647,6 +1762,7 @@ function tickClock() {
 }
 tickClock(); setInterval(tickClock, 30000);
 
+const handoff = takeHandoff(); // ブラウザで開き直したときの引き継ぎ（同期先・操作者・印刷タブ）
 fillCatSelect(document.getElementById('npCat'), CATS[0]);
 renderOperatorChip();
 saveLocalOnly(); // 初回は初期データを端末に保存
@@ -1654,6 +1770,7 @@ renderAll();
 applyPageStyle(ui.orient);
 initSwipe();
 initSync();
+if (handoff && handoff.go === 'print') activateTab('print');
 if (!operator) setTimeout(openOperatorDialog, 400);
 </script>
 </body>

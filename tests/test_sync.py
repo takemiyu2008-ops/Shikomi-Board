@@ -10,6 +10,9 @@
 # - 印刷: 時間帯ごとのページが生成され、両什器のセルの文言が入る
 # - 同期: モック RTDB（1 ノード doc の GET/PUT/if-match/412/空値脱落を再現）に対して
 #   2 端末（別ブラウザコンテキスト）で 反映・新しい方が勝つ統合・オフライン復帰・競合再試行 を検証
+# - 即時反映: 知らせの接続（EventSource）で、相手が何もしなくても数秒で届く。失敗後は自動で送り直す
+#   （モックは 1 回分の知らせを返して切る → EventSource が 0.3 秒ごとにつなぎ直す、で実物の流れを近似）
+# - ホーム画面のアイコン（アプリ表示）: 印刷の注意と「ブラウザで開く」、URL での同期先・操作者の引き継ぎ
 
 import http.server
 import json
@@ -68,6 +71,7 @@ class MockRTDB:
         self.force_412 = 0
         self.put_count = 0
         self.get_count = 0
+        self.stream_count = 0
 
     def cors(self, extra=None):
         h = {
@@ -99,11 +103,17 @@ class MockRTDB:
         segs = path.split('/')  # ['shikomi', '<id>', 'doc', ...]
         store_id = segs[1]
         if request.method == 'GET':
-            self.get_count += 1
             doc = self.docs.get(store_id)
             val = doc['node'] if doc else None
             for seg in segs[3:]:
                 val = val.get(seg) if isinstance(val, dict) else None
+            if 'text/event-stream' in (request.headers.get('accept') or ''):
+                # REST ストリーミング: いまの値を put で 1 回知らせて切る（EventSource が retry の間隔でつなぎ直す）
+                self.stream_count += 1
+                body = 'retry: 300\nevent: put\ndata: ' + json.dumps({'path': '/', 'data': val}) + '\n\n'
+                route.fulfill(status=200, headers=self.cors({'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache'}), body=body)
+                return
+            self.get_count += 1
             headers = self.cors()
             if request.headers.get('x-firebase-etag'):
                 headers['ETag'] = doc['etag'] if doc else 'null-etag'
@@ -156,9 +166,11 @@ def serve(tmp):
     return srv
 
 
-def new_page(browser, mock=None, operator='篠原'):
-    ctx = browser.new_context(viewport={'width': 390, 'height': 844}, has_touch=True, is_mobile=True)
+def new_page(browser, mock=None, operator='篠原', user_agent=None, init=None):
+    ctx = browser.new_context(viewport={'width': 390, 'height': 844}, has_touch=True, is_mobile=True, user_agent=user_agent)
     page = ctx.new_page()
+    if init:
+        page.add_init_script(init)
     page.on('dialog', lambda d: d.accept())
     errors = []
     page.on('pageerror', lambda e: errors.append(str(e)))
@@ -401,10 +413,20 @@ def test_local(browser, base):
     page.click('#orientPortrait')
     check('向きを変えると printArea と @page も追従', page.locator('#printArea .p-page.p-portrait').count() == 5 and 'portrait' in page.evaluate("document.getElementById('pageStyle').textContent"))
     page.click('#orientLandscape')
+    check('ふつうのブラウザではホーム画面の注意を出さない', page.locator('#printStandaloneNote').is_hidden())
+    page.click('#printTrouble')
+    check('「印刷画面が出ないときは」はいつでも案内を開ける', page.locator('#printHelpOverlay.show').count() == 1 and '未実行' in page.locator('#printHelpUa').inner_text())
+    check('ふつうのブラウザの案内にホーム画面の説明は出ない', page.locator('#printHelpStandalone').is_hidden())
+    page.click('#printHelpClose')
+    page.evaluate("window.print = () => { window.dispatchEvent(new Event('beforeprint')); window.dispatchEvent(new Event('afterprint')); }")
+    page.click('#btnPrint')
+    page.wait_for_timeout(1900)
+    check('印刷が済んだ合図（afterprint）が来たら案内は出ない', page.locator('#printHelpOverlay.show').count() == 0)
     page.evaluate("window.print = () => { window.dispatchEvent(new Event('beforeprint')); }")
     page.click('#btnPrint')
     page.wait_for_timeout(1900)
-    check('印刷画面が開いたら案内は出ない', page.locator('#printHelpOverlay.show').count() == 0)
+    check('ふつうのブラウザで弱い合図（beforeprint）だけなら、案内は出さず一言だけ', page.locator('#printHelpOverlay.show').count() == 0 and '印刷画面が出ないときは' in page.inner_text('#toast'))
+    check('来た合図を覚えている', page.evaluate('printDiag.signals') == ['beforeprint'])
     check('印刷: printArea に配置表が入る', page.locator('#printArea .p-page').count() >= 1)
     page.evaluate("window.print = () => {}")
     page.click('#btnPrint')
@@ -523,16 +545,140 @@ def test_sync(browser, base):
     open_fixture(b, 'フライヤー')
     check('B: 什器の枠数変更が反映（13 枠）', board_cells(b).count() == 13)
 
+    # 即時反映: A の変更が、B が何もしなくても数秒で届く（60 秒の見回りを待たない）
+    check('知らせの接続が張られている', mock.stream_count > 0 and a.evaluate('!!stream') and b.evaluate('!!stream'))
+    a.evaluate("setCell('sh-pm','fx-bread',0,0,{pid:'p-b05',qty:4,memo:''})")
+    try:
+        b.wait_for_function("(store.cells['sh-pm:fx-bread:0:0'] || {}).pid === 'p-b05'", timeout=5000)
+        ok = True
+    except Exception:
+        ok = False
+    check('即時反映: A の変更が B に数秒で届く（B は何もしない）', ok)
+    gets = mock.get_count
+    b.wait_for_timeout(1500)
+    check('変化が無ければ本同期はしない（知らせを受けても GET が増えない）', mock.get_count == gets, f'{gets} → {mock.get_count}')
+
+    # 失敗のあと: 通信が戻ったら自動で送り直す（知らせの接続がつながり直したとき）
+    mock.offline = True
+    a.evaluate("setCell('sh-pm','fx-bread',0,1,{pid:'p-b06',qty:null,memo:''})")
+    a.wait_for_function("sync.status === 'error' || sync.status === 'offline'", timeout=5000)
+    mock.offline = False
+    try:
+        a.wait_for_function("sync.status === 'ok' && !sync.busy", timeout=8000)
+    except Exception:
+        pass
+    check('通信が戻ると自動で送り直す', (mock.data()['cells'].get('sh-pm:fx-bread:0:1') or {}).get('pid') == 'p-b06')
+    # 知らせの接続が使えない端末でも、60 秒の見回りが送り直す
+    a.evaluate("closeStream(); stream = { close() {} };")
+    mock.offline = True
+    a.evaluate("setCell('sh-pm','fx-bread',1,0,{pid:'p-b07',qty:null,memo:''})")
+    a.wait_for_function("sync.status === 'error' || sync.status === 'offline'", timeout=5000)
+    mock.offline = False
+    a.wait_for_timeout(800)
+    check('見回りの前はまだ送られていない', (mock.data()['cells'].get('sh-pm:fx-bread:1:0') or {}).get('pid') != 'p-b07')
+    a.evaluate('pollTick()')
+    a.wait_for_function("sync.status === 'ok' && !sync.busy", timeout=5000)
+    check('見回りが失敗した同期を送り直す', (mock.data()['cells'].get('sh-pm:fx-bread:1:0') or {}).get('pid') == 'p-b07')
+    a.evaluate("stream = null; openStream();")
+
+    # 画面が裏に回ったら知らせの接続を閉じ、戻ったら開き直す
+    a.evaluate("Object.defineProperty(document, 'hidden', { configurable: true, get: () => true }); document.dispatchEvent(new Event('visibilitychange'));")
+    check('裏に回ると接続を閉じる', a.evaluate('stream === null'))
+    a.evaluate("Object.defineProperty(document, 'hidden', { configurable: true, get: () => false }); document.dispatchEvent(new Event('visibilitychange'));")
+    check('表に戻ると接続を開き直す', a.evaluate('!!stream'))
+    a.wait_for_function("sync.status === 'ok' && !sync.busy", timeout=5000)
+
     # 解除 → ローカルに残る
     b.click('nav.tabs button[data-tab=settings]')
     b.click('#syncSettings')
     b.click('#syncDisconnect')
     check('B: 解除後もデータは残る', b.inner_text('#syncChip') == '同期未設定' and b.evaluate('liveProducts().length') == 22)
+    check('B: 解除で知らせの接続も閉じる', b.evaluate('stream === null'))
 
     check('A: JS エラーなし', not a.errors, str(a.errors[:3]))
     check('B: JS エラーなし', not b.errors, str(b.errors[:3]))
     ctx_a.close()
     ctx_b.close()
+
+
+IPHONE_UA = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Mobile/15E148 Safari/604.1'
+STANDALONE = "Object.defineProperty(navigator, 'standalone', { get: () => true });"
+
+
+def test_standalone(browser, base):
+    print('[ホーム画面のアイコン（アプリ表示）からの印刷]')
+    mock = MockRTDB()
+    ctx, page = new_page(browser, mock, '森下', user_agent=IPHONE_UA, init=STANDALONE)
+    page.goto(f'{base}/synced/index.html')
+    page.wait_for_selector('#board .cell')
+    connect(page)
+    page.evaluate("setCell('sh-am','fx-bread',0,0,{pid:'p-b09',qty:7,memo:'引き継ぎ確認'})")
+    page.wait_for_timeout(1000)
+    page.wait_for_function("sync.status === 'ok' && !sync.busy", timeout=5000)
+    page.click('nav.tabs button[data-tab=print]')
+    check('アプリ表示: 押す前から注意が出る', not page.locator('#printStandaloneNote').is_hidden())
+    check('アプリ表示（iPhone）: 「Safari で開いて印刷」が出る', page.locator('#printOpenBrowser').is_visible() and page.inner_text('#printOpenBrowser') == 'Safari で開いて印刷')
+    url = page.evaluate('handoffUrl()')
+    store_id = page.evaluate('sync.storeId')
+    check('引き継ぎ URL: # 以降に印刷の印・同期先・操作者', '#' in url and 'go=print' in url and f's={store_id}' in url and '?' not in url, url)
+
+    # 弱い合図（beforeprint）しか来ない＝押しても何も起きない端末 → アプリ表示なら案内を出す
+    page.evaluate("window.print = () => { window.dispatchEvent(new Event('beforeprint')); }")
+    page.click('#btnPrint')
+    page.wait_for_selector('#printHelpOverlay.show', timeout=4000)
+    info = page.locator('#printHelpUa').inner_text()
+    check('アプリ表示: 弱い合図だけなら案内が出る', True)
+    check('案内に表示の種類と来た合図が出る', 'アプリ表示' in info and 'beforeprint' in info, info)
+    check('案内にホーム画面の説明と「Safari で開く」が出る', not page.locator('#printHelpStandalone').is_hidden() and page.inner_text('#printHelpChrome') == 'Safari で開く')
+    page.click('#printHelpClose')
+    check('印刷のあと知らせの接続は開き直される', page.evaluate('!!stream'))
+
+    # 「Safari で開く」は x-safari-https で引き継ぎ URL を開く（実際の遷移はさせず、行き先だけ確かめる）
+    nav = []
+    page.on('request', lambda r: nav.append(r.url) if r.is_navigation_request() else None)
+    page.on('requestfailed', lambda r: nav.append(r.url))
+    page.evaluate("window.__go = null; openInBrowser = new Function('return ' + openInBrowser.toString().replace(/location\\.href = /g, 'window.__go = '))();")
+    page.evaluate('openInBrowser()')
+    go = page.evaluate('window.__go')
+    check('「Safari で開く」の行き先は x-safari-https＋引き継ぎ URL', go == 'x-safari-' + url, str(go))
+
+    # 受け取る側（Safari＝保存場所が別の新しいブラウザ）: 同期先と操作者を受け取り、URL から消し、印刷タブを開く
+    ctx2, p2 = new_page(browser, mock, operator=None, user_agent=IPHONE_UA)
+    p2.goto(url)
+    p2.wait_for_selector('#board .cell', state='attached')
+    check('引き継ぎ: 同期先を受け取る', p2.evaluate('sync.storeId') == store_id)
+    check('引き継ぎ: 操作者を受け取る（名簿にある名前だけ）', p2.evaluate('operator') == '森下')
+    check('引き継ぎ: URL から印を消す', p2.evaluate('location.hash') == '' and 's=' not in p2.url)
+    check('引き継ぎ: 印刷タブが開く', p2.locator('#tab-print.active').count() == 1)
+    p2.wait_for_function("sync.status === 'ok' && !sync.busy && (store.cells['sh-am:fx-bread:0:0'] || {}).qty === 7", timeout=6000)
+    check('引き継ぎ: 同じ配置表が出る（印刷用の紙面にも）', '引き継ぎ確認' in p2.locator('#printArea').inner_html())
+    check('ブラウザ表示では注意を出さない', p2.locator('#printStandaloneNote').is_hidden())
+
+    # すでに別の同期先が設定されている端末は上書きしない。でたらめな値も受け取らない
+    other = 'f' * 64
+    p2.evaluate(f"localStorage.setItem('shikomi-sync-v1', JSON.stringify({{storeId: '{other}'}}))")
+    p2.goto('about:blank')
+    p2.goto(f'{base}/synced/index.html#go=print&s={store_id}')
+    p2.wait_for_selector('#board .cell', state='attached')
+    check('引き継ぎ: 設定済みの同期先は上書きしない', p2.evaluate('sync.storeId') == other)
+    ctx3, p3 = new_page(browser, mock, operator=None)
+    p3.goto(f'{base}/synced/index.html#go=print&s=zzz&o=だれか')
+    p3.wait_for_selector('#board .cell', state='attached')
+    check('引き継ぎ: 形の違う同期先・名簿に無い操作者は受け取らない', p3.evaluate('sync.storeId') is None and p3.evaluate('operator') == '')
+
+    # Android: 保存場所は Chrome と共通なので、同期先は付けず印だけ（intent リンクは # を運べないため ? で渡す）
+    ctx4, p4 = new_page(browser, mock, '橋本', user_agent='Mozilla/5.0 (Linux; Android 15; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36',
+                        init="const mm = window.matchMedia.bind(window); window.matchMedia = q => /display-mode: standalone/.test(q) ? { matches: true, addEventListener() {}, removeEventListener() {} } : mm(q);")
+    p4.goto(f'{base}/synced/index.html?go=print')
+    p4.wait_for_selector('#board .cell', state='attached')
+    check('Android: ? の印でも印刷タブが開き、URL から消える', p4.locator('#tab-print.active').count() == 1 and '?' not in p4.url)
+    check('Android のアプリ表示: 注意と「Chrome で開いて印刷」', not p4.locator('#printStandaloneNote').is_hidden() and p4.inner_text('#printOpenBrowser') == 'Chrome で開いて印刷')
+    check('Android の引き継ぎ URL に同期先は載せない', p4.evaluate('handoffUrl()').endswith('?go=print'))
+
+    for name, pg in (('アプリ表示', page), ('引き継ぎ先', p2), ('不正な値', p3), ('Android', p4)):
+        check(f'{name}: JS エラーなし', not pg.errors, str(pg.errors[:3]))
+    for c in (ctx, ctx2, ctx3, ctx4):
+        c.close()
 
 
 def main():
@@ -545,6 +691,7 @@ def main():
             browser = p.chromium.launch()
             test_local(browser, base)
             test_sync(browser, base)
+            test_standalone(browser, base)
             browser.close()
         srv.shutdown()
     finally:
